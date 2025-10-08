@@ -1,53 +1,129 @@
-name: Deploy Rhythm App
+name: Deploy Full Stack
 
 on:
-  workflow_dispatch:   # manual trigger
+  workflow_dispatch:
   push:
-    branches:
-      - main
+    branches: [ main, master ]
+  schedule:
+    # Optional: Daily rebuild to get latest changes from sub-repos
+    - cron: '0 2 * * *'
+
+env:
+  REGISTRY: ghcr.io
+  BACKEND_IMAGE: ${{ github.repository }}/backend
+  FRONTEND_IMAGE: ${{ github.repository }}/frontend
 
 jobs:
-  deploy:
+  build-and-deploy:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    
     steps:
-      # 1️⃣ Checkout CI/CD repo (this repo)
-      - name: Checkout ci-cd repo
-        uses: actions/checkout@v3
-
-      # 2️⃣ Checkout frontend
-      - name: Checkout frontend
-        uses: actions/checkout@v3
+      - name: Checkout orchestration repo
+        uses: actions/checkout@v4
         with:
-          repository: pudissss/rhythmfront
+          submodules: recursive
           token: ${{ secrets.GITHUB_TOKEN }}
-          path: frontend
 
-      # 3️⃣ Checkout backend
-      - name: Checkout backend
-        uses: actions/checkout@v3
-        with:
-          repository: pudissss/rhythmback
-          token: ${{ secrets.GITHUB_TOKEN }}
-          path: backend
-
-      # 4️⃣ Setup SSH
-      - name: Setup SSH
-        uses: webfactory/ssh-agent@v0.7.0
-        with:
-          ssh-private-key: ${{ secrets.EC2_SSH_KEY }}
-
-      # 5️⃣ Sync code + configs to EC2
-      - name: Copy repos & configs to EC2
+      - name: Clone frontend repo
         run: |
-          rsync -avz -e "ssh -o StrictHostKeyChecking=no" ./frontend ./backend ./gitactions/* \
-          ${{ secrets.EC2_USER }}@${{ secrets.EC2_HOST }}:~/apps/
+          git clone https://github.com/pudissss/rhythmfront.git frontend
+          cd frontend
+          git checkout main
 
-      # 6️⃣ Build & Restart containers
-      - name: Deploy on EC2
+      - name: Clone backend repo
         run: |
-          ssh -o StrictHostKeyChecking=no ${{ secrets.EC2_USER }}@${{ secrets.EC2_HOST }} << 'EOF'
-          cd ~/apps
-          docker compose down
-          docker compose build
-          docker compose up -d
-          EOF
+          git clone https://github.com/pudissss/rhythmback.git backend
+          cd backend
+          git checkout main
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata for backend
+        id: backend-meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.BACKEND_IMAGE }}
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=sha,prefix={{branch}}-
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Extract metadata for frontend
+        id: frontend-meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.FRONTEND_IMAGE }}
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=sha,prefix={{branch}}-
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build and push backend
+        uses: docker/build-push-action@v6
+        with:
+          context: ./backend
+          file: ./Dockerfile.backend
+          push: true
+          tags: ${{ steps.backend-meta.outputs.tags }}
+          labels: ${{ steps.backend-meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build and push frontend
+        uses: docker/build-push-action@v6
+        with:
+          context: ./frontend
+          file: ./Dockerfile.frontend
+          push: true
+          tags: ${{ steps.frontend-meta.outputs.tags }}
+          labels: ${{ steps.frontend-meta.outputs.labels }}
+          build-args: |
+            VITE_BASE_API_URL=${{ vars.BACKEND_URL || 'http://localhost:8080' }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Update docker-compose with image tags
+        run: |
+          # Update docker-compose.yml to use the built images
+          sed -i "s|build:|image: ${{ env.REGISTRY }}/${{ env.BACKEND_IMAGE }}:${{ steps.backend-meta.outputs.version }}|g" docker-compose.yml
+          sed -i "s|context: ./backend||g" docker-compose.yml
+          sed -i "s|dockerfile: Dockerfile.backend||g" docker-compose.yml
+          
+          sed -i "s|build:|image: ${{ env.REGISTRY }}/${{ env.FRONTEND_IMAGE }}:${{ steps.frontend-meta.outputs.version }}|g" docker-compose.yml
+          sed -i "s|context: ./frontend||g" docker-compose.yml
+          sed -i "s|dockerfile: Dockerfile.frontend||g" docker-compose.yml
+
+      - name: Deploy to server (optional)
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
+        run: |
+          # Add your deployment commands here
+          # Example: SSH to server and run docker-compose up
+          echo "Deploying to production server..."
+          # ssh user@server "cd /path/to/app && docker-compose pull && docker-compose up -d"
+
+      - name: Create deployment artifact
+        run: |
+          mkdir -p deployment
+          cp docker-compose.yml deployment/
+          cp nginx.conf deployment/
+          echo "Backend Image: ${{ env.REGISTRY }}/${{ env.BACKEND_IMAGE }}:${{ steps.backend-meta.outputs.version }}" > deployment/images.txt
+          echo "Frontend Image: ${{ env.REGISTRY }}/${{ env.FRONTEND_IMAGE }}:${{ steps.frontend-meta.outputs.version }}" >> deployment/images.txt
+
+      - name: Upload deployment files
+        uses: actions/upload-artifact@v4
+        with:
+          name: deployment-files
+          path: deployment/
