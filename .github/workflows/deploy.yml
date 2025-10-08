@@ -140,6 +140,12 @@ jobs:
               echo "✅ Docker already installed"
             fi
             
+            # Fix Docker permissions
+            echo "🔧 Fixing Docker permissions..."
+            sudo usermod -aG docker $USER
+            sudo chmod 666 /var/run/docker.sock
+            newgrp docker << EONG
+            
             # Install Docker Compose if not present
             if ! command -v docker-compose &> /dev/null; then
               echo "🔧 Installing Docker Compose..."
@@ -242,6 +248,7 @@ jobs:
             echo "Frontend: http://${{ secrets.EC2_HOST }}"
             echo "Backend: http://${{ secrets.EC2_HOST }}:8080"
             echo "Database: ${{ secrets.EC2_HOST }}:3306"
+            EONG
 
       - name: Create deployment artifact
         run: |
