@@ -39,6 +39,10 @@ jobs:
           cd backend
           git checkout main
 
+      - name: Copy nginx config to frontend
+        run: |
+          cp nginx.conf frontend/nginx.conf
+
       - name: Setup Docker Buildx
         uses: docker/setup-buildx-action@v3
 
